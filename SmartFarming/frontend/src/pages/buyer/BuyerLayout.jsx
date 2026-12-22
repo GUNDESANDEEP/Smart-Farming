@@ -1,6 +1,7 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { useNavigate, useLocation, Link } from 'react-router-dom';
 import { useAuthStore } from '../../store/authStore';
+import { API_BASE_URL } from '../../services/api';
 import '../../styles/buyer.css';
 
 const NAV_SECTIONS = [
@@ -58,12 +59,6 @@ const NAV_SECTIONS = [
   },
 ];
 
-const SAMPLE_NOTIFICATIONS = [
-  { id: 1, type: 'order', icon: '📦', title: 'Order Update', text: 'Your order is out for delivery', time: '5 min ago', unread: true },
-  { id: 2, type: 'promo', icon: '🎉', title: 'Special Offer', text: '20% off on organic vegetables!', time: '1 hour ago', unread: true },
-  { id: 3, type: 'delivery', icon: '✅', title: 'Delivered', text: 'Order #SF-20260624-1234 delivered', time: '3 hours ago', unread: false },
-];
-
 export default function BuyerLayout({ children }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -71,9 +66,89 @@ export default function BuyerLayout({ children }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [notifPanelOpen, setNotifPanelOpen] = useState(false);
-  const [notifications, setNotifications] = useState(SAMPLE_NOTIFICATIONS);
+  const [notifications, setNotifications] = useState([]);
   const profileRef = useRef(null);
   const notifRef = useRef(null);
+  const markingReadRef = useRef(false);
+
+  const formatTimeAgo = (ts) => {
+    try {
+      const diff = Math.floor((Date.now() - new Date(ts).getTime()) / 60000);
+      if (isNaN(diff) || diff < 1) return 'Just now';
+      if (diff < 60) return `${diff} min ago`;
+      if (diff < 1440) return `${Math.floor(diff / 60)}h ago`;
+      return `${Math.floor(diff / 1440)}d ago`;
+    } catch { return 'Just now'; }
+  };
+
+  const getNotifIcon = (type) => {
+    const map = { order: '📦', delivery: '✅', promo: '🎉', message: '💬', alert: '⚠️', admin: '📢' };
+    return map[type] || '🔔';
+  };
+
+  const persistLocalRead = (localId = null) => {
+    try {
+      const stored = JSON.parse(localStorage.getItem('sf_notifications_buyers') || '[]');
+      const updated = stored.map(n =>
+        localId === null || `local_${n.id}` === localId ? { ...n, read: true } : n
+      );
+      localStorage.setItem('sf_notifications_buyers', JSON.stringify(updated));
+    } catch {}
+  };
+
+  // Load real notifications from PostgreSQL backend + localStorage fallback
+  const loadBuyerNotifs = async () => {
+    if (markingReadRef.current) return;
+    let dbNotifs = [];
+    try {
+      const token = localStorage.getItem('access_token');
+      if (token) {
+        const res = await fetch(`${API_BASE_URL}/auth/notifications`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await res.json();
+        const list = data?.success
+          ? (data.notifications || [])
+          : (Array.isArray(data) ? data : []);
+        dbNotifs = list.map(n => ({
+          id: n.id,
+          type: n.type || 'admin',
+          icon: getNotifIcon(n.type || 'admin'),
+          title: n.title || (n.type === 'admin' ? 'Admin Announcement' : 'Notification'),
+          text: n.message,
+          time: formatTimeAgo(n.created_at || n.timestamp),
+          unread: !n.is_read,
+          isAdmin: (n.type || 'admin') === 'admin',
+          isDb: true,
+        }));
+      }
+    } catch (err) {
+      console.error('Error loading buyer notifications from API:', err);
+    }
+
+    // Load localStorage admin broadcasts (deduplicated against DB rows)
+    let localNotifs = [];
+    try {
+      const dbMessages = new Set(dbNotifs.map(n => (n.text || '').trim().toLowerCase()));
+      const stored = JSON.parse(localStorage.getItem('sf_notifications_buyers') || '[]');
+      localNotifs = stored
+        .filter(n => !n.dismissed && !dbMessages.has((n.message || '').trim().toLowerCase()))
+        .map(n => ({
+          id: `local_${n.id}`,
+          type: 'admin',
+          icon: '📢',
+          title: 'Admin Announcement',
+          text: n.message,
+          time: formatTimeAgo(n.timestamp),
+          unread: !n.read,
+          isAdmin: true,
+          isDb: false,
+        }));
+    } catch {}
+
+    if (markingReadRef.current) return;
+    setNotifications([...dbNotifs, ...localNotifs]);
+  };
 
   useEffect(() => {
     const handleClick = (e) => {
@@ -81,7 +156,23 @@ export default function BuyerLayout({ children }) {
       if (notifRef.current && !notifRef.current.contains(e.target)) setNotifPanelOpen(false);
     };
     document.addEventListener('mousedown', handleClick);
-    return () => document.removeEventListener('mousedown', handleClick);
+
+    loadBuyerNotifs();
+    const pollInterval = setInterval(loadBuyerNotifs, 10000);
+    const handleStorage = (e) => { if (e.key === 'sf_notifications_buyers') loadBuyerNotifs(); };
+    const handleFocus = () => loadBuyerNotifs();
+    const handleVis = () => { if (document.visibilityState === 'visible') loadBuyerNotifs(); };
+    window.addEventListener('storage', handleStorage);
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVis);
+
+    return () => {
+      clearInterval(pollInterval);
+      document.removeEventListener('mousedown', handleClick);
+      window.removeEventListener('storage', handleStorage);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVis);
+    };
   }, []);
 
   const handleLogout = async () => {
@@ -102,8 +193,23 @@ export default function BuyerLayout({ children }) {
   const userInitials = `${(nameParts[0] || 'B')[0]}${(nameParts[1] || '')[0] || ''}`.toUpperCase();
   const unreadCount = notifications.filter(n => n.unread).length;
 
-  const markAllRead = () => {
+  const markAllRead = async () => {
+    markingReadRef.current = true;
     setNotifications(prev => prev.map(n => ({ ...n, unread: false })));
+    persistLocalRead(null);
+    try {
+      const token = localStorage.getItem('access_token');
+      if (!token) return;
+      await fetch(`${API_BASE_URL}/auth/notifications/read-all`, {
+        method: 'POST',
+        keepalive: true,
+        headers: { Authorization: `Bearer ${token}` }
+      });
+    } catch (err) {
+      console.error('Error marking buyer notifications read:', err);
+    } finally {
+      markingReadRef.current = false;
+    }
   };
 
   const profileMenuItems = [
@@ -194,7 +300,14 @@ export default function BuyerLayout({ children }) {
             <div ref={notifRef} style={{ position: 'relative' }}>
               <button
                 className="buyer-topbar-btn"
-                onClick={() => { setNotifPanelOpen(!notifPanelOpen); setProfileMenuOpen(false); }}
+                onClick={() => {
+                  const nextOpen = !notifPanelOpen;
+                  setNotifPanelOpen(nextOpen);
+                  setProfileMenuOpen(false);
+                  if (nextOpen && unreadCount > 0) {
+                    markAllRead();
+                  }
+                }}
                 title="Notifications"
               >
                 🔔
@@ -214,15 +327,34 @@ export default function BuyerLayout({ children }) {
                       <div
                         key={n.id}
                         className={`buyer-notif-item ${n.unread ? 'unread' : ''}`}
-                        onClick={() => {
+                        onClick={async () => {
                           setNotifications(prev => prev.map(x => x.id === n.id ? { ...x, unread: false } : x));
+                          if (typeof n.id === 'number') {
+                            try {
+                              const token = localStorage.getItem('access_token');
+                              if (token) {
+                                await fetch(`${API_BASE_URL}/auth/notifications/${n.id}/read`, {
+                                  method: 'POST',
+                                  keepalive: true,
+                                  headers: { Authorization: `Bearer ${token}` }
+                                });
+                              }
+                            } catch (e) {
+                              console.error('Error marking single buyer notification read:', e);
+                            }
+                          } else if (typeof n.id === 'string' && n.id.startsWith('local_')) {
+                            persistLocalRead(n.id);
+                          }
                           if (n.type === 'order' || n.type === 'delivery') navigate('/buyer/orders');
                           setNotifPanelOpen(false);
                         }}
                       >
                         <div className={`notif-icon ${n.type}`}>{n.icon}</div>
                         <div className="notif-content">
-                          <p className="notif-title">{n.title}</p>
+                          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                            <p className="notif-title">{n.title}</p>
+                            {n.isAdmin && <span style={{ fontSize: '0.5rem', fontWeight: 700, padding: '1px 5px', borderRadius: 4, background: '#fef3c7', color: '#d97706', border: '1px solid #fde68a', whiteSpace: 'nowrap' }}>ADMIN</span>}
+                          </div>
                           <p className="notif-text">{n.text}</p>
                           <span className="notif-time">{n.time}</span>
                         </div>
