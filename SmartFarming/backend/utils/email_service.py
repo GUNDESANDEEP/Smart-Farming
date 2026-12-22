@@ -216,7 +216,7 @@ class EmailService:
         html_body = _build_otp_html(purpose_text, otp_code, expiry_text)
         
         try:
-            email_sent = EmailService._send_email(recipient_email, subject, html_body)
+            email_sent = EmailService._send_email(recipient_email, subject, html_body, sync=True)
             if email_sent:
                 return {"sent": True}
             else:
@@ -224,7 +224,7 @@ class EmailService:
                 return {"sent": False, "reason": "send_failed"}
         except Exception as e:
             print(f"[OTP] Email send exception for {recipient_email}: {e}")
-            return {"sent": False, "error": "Failed to send OTP email"}
+            return {"sent": False, "error": str(e)}
     
     @staticmethod
     def send_password_reset_email(recipient_email, reset_token, user_name):
@@ -330,18 +330,19 @@ class EmailService:
             return False
     
     @staticmethod
-    def _send_email(recipient_email, subject, html_body, plain_body=None):
-        """Internal method to send email via Brevo HTTP API asynchronously."""
+    def _send_email(recipient_email, subject, html_body, plain_body=None, sync=False):
+        """Internal method to send email via Brevo HTTP API (sync or async)."""
         if not plain_body:
             plain_body = _html_to_plaintext(html_body)
         
         if not BREVO_API_KEY:
-            print(f"[ERROR] Brevo API Key not configured. Set BREVO_API_KEY in .env")
+            print(f"[ERROR] Brevo API Key not configured. Set BREVO_API_KEY in .env / Render Environment")
             return False
         
         try:
             import json
             import urllib.request
+            import urllib.error
             import threading
             
             payload = {
@@ -360,7 +361,7 @@ class EmailService:
                 "textContent": plain_body
             }
             
-            def send_async():
+            def do_send():
                 try:
                     req = urllib.request.Request(
                         "https://api.brevo.com/v3/smtp/email",
@@ -372,18 +373,32 @@ class EmailService:
                         },
                         method='POST'
                     )
-                    with urllib.request.urlopen(req, timeout=10) as response:
-                        if response.getcode() in (200, 201, 202):
-                            print(f"[OK] Email sent via Brevo HTTP API to {recipient_email}")
+                    with urllib.request.urlopen(req, timeout=15) as response:
+                        code = response.getcode()
+                        if code in (200, 201, 202):
+                            print(f"[OK] Email sent via Brevo HTTP API to {recipient_email} (HTTP {code})")
+                            return True
                         else:
-                            print(f"[ERROR] Brevo HTTP API returned status: {response.getcode()}")
+                            print(f"[ERROR] Brevo HTTP API returned status: {code}")
+                            return False
+                except urllib.error.HTTPError as he:
+                    err_body = ""
+                    try:
+                        err_body = he.read().decode('utf-8', errors='replace')
+                    except Exception:
+                        pass
+                    print(f"[ERROR] Brevo HTTP {he.code} for {recipient_email}: {err_body}")
+                    return False
                 except Exception as e:
                     print(f"[ERROR] Brevo HTTP API send failed for {recipient_email}: {e}")
+                    return False
             
-            threading.Thread(target=send_async, daemon=True).start()
+            if sync:
+                return do_send()
+            threading.Thread(target=do_send, daemon=True).start()
             return True
         except Exception as e:
-            print(f"[ERROR] Failed to start async Brevo email thread: {e}")
+            print(f"[ERROR] Failed to send Brevo email: {e}")
             return False
 
 
