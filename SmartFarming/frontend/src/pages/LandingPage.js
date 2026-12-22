@@ -18,13 +18,15 @@ const LandingPage = () => {
   // Payment modal state
   const [showPayModal, setShowPayModal] = useState(false);
   const [payStep, setPayStep] = useState(1); // 1=form, 2=QR, 3=OTP, 4=success
-  const [payForm, setPayForm] = useState({ phone: '', amount: '', productId: '', upiId: '' });
+  const [payForm, setPayForm] = useState({ phone: '', email: '', amount: '', productId: '', upiId: '' });
   const [qrData, setQrData] = useState(null);
   const [otpInput, setOtpInput] = useState('');
   const [otpLoading, setOtpLoading] = useState(false);
+  const [sendingOtp, setSendingOtp] = useState(false);
   const [paymentSuccess, setPaymentSuccess] = useState(null);
   const [productInfo, setProductInfo] = useState(null);
   const [loadingProduct, setLoadingProduct] = useState(false);
+  const [emailReceiptSent, setEmailReceiptSent] = useState(false);
 
   useEffect(() => {
     const handleScroll = () => setScrollY(window.scrollY);
@@ -57,70 +59,96 @@ const LandingPage = () => {
     }
   };
 
-  /* Generate UPI QR */
-  const handleGenerateQR = async () => {
-    const { phone, amount, upiId } = payForm;
+  const openPayModal = () => {
+    try {
+      const u = JSON.parse(localStorage.getItem('user') || '{}');
+      setPayForm(prev => ({
+        ...prev,
+        email: prev.email || u.email || '',
+        phone: prev.phone || (u.phone || '').replace(/\D/g, '').slice(-10),
+      }));
+    } catch {}
+    setShowPayModal(true);
+  };
+
+  /* Generate UPI QR (works without login!) */
+  const handleGenerateQR = () => {
+    const { phone, email, amount, upiId, productId } = payForm;
     if (!phone || phone.length < 10) { toast.error('Enter a valid 10-digit phone number'); return; }
+    if (!email || !email.includes('@') || !email.includes('.')) { toast.error('Enter a valid email address for the receipt'); return; }
     if (!amount || parseFloat(amount) <= 0) { toast.error('Enter a valid amount'); return; }
 
     const payeeUPI = (upiId || `${phone}@ybl`).trim();
     const amountVal = parseFloat(amount).toFixed(2);
-    const txnNote = payForm.productId ? `SmartFarm-Product-${payForm.productId}` : 'SmartFarm-Payment';
+    const txnNote = productId ? `SmartFarm-Product-${productId}` : 'SmartFarm-Payment';
     const upiLink = `upi://pay?pa=${encodeURIComponent(payeeUPI)}&pn=SmartFarm&am=${amountVal}&cu=INR&tn=${encodeURIComponent(txnNote)}`;
 
     setQrData({ upiLink, payeeUPI, amount: amountVal, qrImageUrl: generateQRCodeURL(upiLink, 250) });
     setPayStep(2);
+  };
 
-    // Generate OTP for verification only if user is logged in (prevents 401 redirect)
-    const token = localStorage.getItem('access_token');
-    if (!token) return;
+  /* Send OTP to given email after user pays, so receipt gets emailed & saved */
+  const handlePaidClick = async () => {
+    setSendingOtp(true);
     try {
-      const userStr = localStorage.getItem('user');
-      let userEmail = '';
-      if (userStr) {
-        try {
-          const u = JSON.parse(userStr);
-          userEmail = u.email || '';
-        } catch {}
-      }
-      
+      const items = productInfo
+        ? [{
+            product_id: productInfo.id,
+            product_name: productInfo.name,
+            quantity: 1,
+            price_per_kg: parseFloat(productInfo.price || payForm.amount),
+            unit: productInfo.unit || 'kg',
+            item_total: parseFloat(payForm.amount),
+          }]
+        : payForm.productId
+        ? [{
+            product_id: payForm.productId,
+            product_name: `Product #${payForm.productId}`,
+            quantity: 1,
+            price_per_kg: parseFloat(payForm.amount),
+            item_total: parseFloat(payForm.amount),
+          }]
+        : [];
+
       await paymentsAPI.generatePaymentOTP({
-        amount: parseFloat(amount),
-        items: productInfo ? [{ product_name: productInfo.name, quantity: 1, price_per_kg: productInfo.price }] : [],
+        amount: parseFloat(payForm.amount),
+        items,
+        product_id: payForm.productId || null,
         farmer_id: productInfo?.farmer_id || null,
-        buyer_phone: phone,
-        buyer_email: userEmail,
+        buyer_phone: payForm.phone,
+        buyer_email: payForm.email.trim(),
+        payee_upi: qrData?.payeeUPI || payForm.upiId || `${payForm.phone}@ybl`,
       });
-    } catch (err) { /* OTP generation fallback */ }
-  };
-
-  const handlePaidClick = () => {
-    const token = localStorage.getItem('access_token');
-    if (!token) {
-      toast.error('Please login to verify your payment and get a receipt.');
-      resetPayModal();
-      navigate('/login');
-      return;
+      toast.success(`Verification OTP sent to ${payForm.email.trim()}`);
+      setPayStep(3);
+    } catch (err) {
+      toast.error(err.response?.data?.error || err.response?.data?.detail || 'Failed to send verification OTP');
+    } finally {
+      setSendingOtp(false);
     }
-    setPayStep(3);
   };
 
-  /* Verify OTP */
+  /* Verify OTP & email full receipt */
   const handleVerifyOTP = async () => {
     if (!otpInput || otpInput.length !== 6) { toast.error('Enter the 6-digit OTP'); return; }
     setOtpLoading(true);
     try {
-      const res = await paymentsAPI.verifyPaymentOTP({ otp: otpInput });
-      if (res.data?.verified) { setPaymentSuccess(res.data.payment); setPayStep(4); }
+      const res = await paymentsAPI.verifyPaymentOTP({ otp: otpInput, email: payForm.email.trim() });
+      if (res.data?.verified) {
+        setPaymentSuccess(res.data.payment);
+        setEmailReceiptSent(!!res.data.email_sent);
+        setPayStep(4);
+        toast.success(res.data.email_sent ? `Receipt sent to ${payForm.email.trim()}!` : 'Payment recorded!');
+      }
     } catch (e) {
-      toast.error(e.response?.data?.error || 'Invalid or expired OTP');
+      toast.error(e.response?.data?.error || e.response?.data?.detail || 'Invalid or expired OTP');
     } finally { setOtpLoading(false); }
   };
 
   const resetPayModal = () => {
     setShowPayModal(false); setPayStep(1); setQrData(null); setOtpInput('');
-    setPayForm({ phone: '', amount: '', productId: '', upiId: '' });
-    setPaymentSuccess(null); setProductInfo(null);
+    setPayForm({ phone: '', email: '', amount: '', productId: '', upiId: '' });
+    setPaymentSuccess(null); setProductInfo(null); setEmailReceiptSent(false);
   };
 
   /* ──────── INPUT STYLE ──────── */
@@ -145,7 +173,7 @@ const LandingPage = () => {
             <a href="#features" className="nav-link">Features</a>
             <a href="#roles" className="nav-link">Get Started</a>
             <a href="#footer" className="nav-link">Contact</a>
-            <button className="otp-shine-btn" onClick={() => setShowPayModal(true)}>
+            <button className="otp-shine-btn" onClick={openPayModal}>
               UPI Payment
             </button>
             <button className="btn btn-outline" onClick={() => navigate('/login')}>Login</button>
@@ -173,6 +201,13 @@ const LandingPage = () => {
                   <input type="tel" maxLength={10} value={payForm.phone}
                     onChange={e => setPayForm(p => ({ ...p, phone: e.target.value.replace(/\D/g, '') }))}
                     placeholder="Enter 10-digit number" style={inputStyle} />
+                </div>
+                {/* Email */}
+                <div>
+                  <label style={{ fontSize: '0.78rem', fontWeight: 600, color: '#374151', display: 'block', marginBottom: '4px' }}>Email (for payment receipt) *</label>
+                  <input type="email" value={payForm.email}
+                    onChange={e => setPayForm(p => ({ ...p, email: e.target.value }))}
+                    placeholder="you@example.com" style={inputStyle} />
                 </div>
                 {/* UPI ID */}
                 <div>
@@ -205,7 +240,7 @@ const LandingPage = () => {
               </div>
 
               <button className="otp-verify-btn" onClick={handleGenerateQR}
-                disabled={!payForm.phone || !payForm.amount} style={{ marginTop: '16px' }}>
+                disabled={!payForm.phone || !payForm.email || !payForm.amount} style={{ marginTop: '16px' }}>
                 Generate UPI QR Code
               </button>
               <button className="otp-cancel-btn" onClick={resetPayModal}>Cancel</button>
@@ -245,9 +280,9 @@ const LandingPage = () => {
                 }}>Open UPI App</a>
               </div>
 
-              <button className="otp-verify-btn" onClick={handlePaidClick}
+              <button className="otp-verify-btn" onClick={handlePaidClick} disabled={sendingOtp}
                 style={{ background: 'linear-gradient(135deg,#1d4ed8,#3b82f6)' }}>
-                {localStorage.getItem('access_token') ? 'I have Paid - Verify Now' : 'Login to Verify & Get Receipt'}
+                {sendingOtp ? 'Sending OTP...' : 'I have Paid — Send Receipt to Email'}
               </button>
               <button className="otp-cancel-btn" onClick={() => setPayStep(1)}>Back</button>
             </>)}
@@ -257,7 +292,7 @@ const LandingPage = () => {
               <div style={{ textAlign: 'center', marginBottom: '8px' }}>
                 <div style={{ fontSize: '2.2rem' }}>🔐</div>
                 <h2 style={{ margin: '4px 0', fontSize: '1.2rem', color: '#14532d' }}>Verify Payment</h2>
-                <p style={{ margin: 0, fontSize: '0.82rem', color: '#6b7280' }}>Enter the 6-digit OTP sent to your email</p>
+                <p style={{ margin: 0, fontSize: '0.82rem', color: '#6b7280' }}>Enter the 6-digit OTP sent to <strong>{payForm.email}</strong></p>
               </div>
 
               <div style={{ background: '#f0fdf4', borderRadius: '12px', padding: '10px 16px', margin: '10px 0', border: '1px solid #bbf7d0', textAlign: 'center' }}>
@@ -308,6 +343,16 @@ const LandingPage = () => {
                 <div style={{ background: '#f1f5f9', padding: '5px 14px', borderRadius: '8px', display: 'inline-block', fontSize: '0.75rem', color: '#475569', fontFamily: 'monospace' }}>
                   TXN: {paymentSuccess.transaction_id}
                 </div>
+                {paymentSuccess.receipt_id && (
+                  <p style={{ margin: '6px 0 0', fontSize: '0.75rem', color: '#166534', fontWeight: 600 }}>
+                    Receipt: {paymentSuccess.receipt_id}
+                  </p>
+                )}
+                {emailReceiptSent && (
+                  <p style={{ margin: '4px 0 0', fontSize: '0.76rem', color: '#15803d' }}>
+                    📧 Full receipt sent to <strong>{paymentSuccess.buyer?.email || payForm.email}</strong>
+                  </p>
+                )}
               </div>
 
               {/* Receipt */}
@@ -318,6 +363,12 @@ const LandingPage = () => {
                     <span style={{ fontWeight: 600, color: '#1f2937' }}>{paymentSuccess.buyer.name}</span>
                   </div>
                 )}
+                {paymentSuccess.buyer?.email && (
+                  <div style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', fontSize: '0.82rem', borderBottom: '1px solid #f3f4f6' }}>
+                    <span style={{ color: '#6b7280' }}>Email</span>
+                    <span style={{ fontWeight: 600, color: '#1f2937' }}>{paymentSuccess.buyer.email}</span>
+                  </div>
+                )}
                 {paymentSuccess.farmer?.name && (
                   <div style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', fontSize: '0.82rem', borderBottom: '1px solid #f3f4f6' }}>
                     <span style={{ color: '#6b7280' }}>Farmer</span>
@@ -326,7 +377,9 @@ const LandingPage = () => {
                 )}
                 {paymentSuccess.items?.length > 0 && paymentSuccess.items.map((item, idx) => (
                   <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', padding: '5px 0', fontSize: '0.82rem', borderBottom: '1px solid #f3f4f6' }}>
-                    <span style={{ color: '#6b7280' }}>{item.product_name || 'Product'}</span>
+                    <span style={{ color: '#6b7280' }}>
+                      {item.product_id ? `#${item.product_id} ` : ''}{item.product_name || 'Product'}
+                    </span>
                     <span style={{ fontWeight: 600 }}>{item.quantity || 1} x Rs.{item.price_per_kg || item.price}</span>
                   </div>
                 ))}

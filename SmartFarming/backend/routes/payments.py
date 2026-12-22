@@ -120,11 +120,11 @@ def _serialize_row(row):
     return out
 
 
-def _send_email(to_email, subject, body_html):
+def _send_email(to_email, subject, body_html, sync=False):
     """Send email via the shared EmailService (which uses Brevo HTTP API)."""
     try:
         from utils.email_service import EmailService
-        return EmailService._send_email(to_email, subject, body_html)
+        return EmailService._send_email(to_email, subject, body_html, sync=sync)
     except Exception as e:
         print(f"[ERROR] Email error via EmailService (payments): {e}")
         return False
@@ -1256,6 +1256,344 @@ async def fa_send_receipt_direct(request: FastAPIRequest):
         return _pjson({'success': True, 'results': results})
     except Exception as e:
         print(f"FA Direct send receipt error: {e}")
+        return _pjson({'error': str(e)}, 500)
+
+
+@payments_router.post('/generate-payment-otp')
+async def fa_generate_payment_otp(request: FastAPIRequest):
+    """Generate payment verification OTP for BOTH logged-in buyers and guests, send via Brevo email."""
+    try:
+        data = await request.json()
+        amount = float(data.get('amount') or 0)
+        buyer_email = (data.get('buyer_email') or '').strip()
+        buyer_phone = (data.get('buyer_phone') or '').strip()
+        payee_upi = (data.get('payee_upi') or '').strip()
+        product_id = data.get('product_id')
+        farmer_id = data.get('farmer_id')
+        raw_items = data.get('items') or []
+
+        if amount <= 0:
+            return _pjson({'error': 'Enter a valid amount'}, 400)
+        if not buyer_email or '@' not in buyer_email or '.' not in buyer_email:
+            return _pjson({'error': 'Enter a valid email address to receive your OTP and receipt'}, 400)
+
+        # Optional JWT (guests allowed)
+        buyer_id = None
+        buyer_name = data.get('buyer_name') or 'Guest Customer'
+        try:
+            auth = request.headers.get('Authorization', '')
+            if auth.startswith('Bearer '):
+                decoded = fa_decode_token(auth[7:])
+                sub = decoded.get('sub')
+                if sub:
+                    buyer_id = int(sub)
+                    b = BaseModel.execute_query(
+                        "SELECT first_name, last_name FROM buyers WHERE id = %s",
+                        (buyer_id,), fetch_one=True
+                    )
+                    if b:
+                        buyer_name = f"{b.get('first_name','')} {b.get('last_name','')}".strip() or buyer_name
+        except Exception:
+            buyer_id = None
+
+        # Enrich item from products table when product_id is provided
+        items = list(raw_items) if isinstance(raw_items, list) else []
+        if product_id not in (None, ''):
+            try:
+                pid_int = int(product_id)
+                prod = BaseModel.execute_query(
+                    "SELECT id, name, price, unit, farmer_id FROM products WHERE id = %s",
+                    (pid_int,), fetch_one=True
+                )
+                if prod:
+                    if not farmer_id:
+                        farmer_id = prod.get('farmer_id')
+                    if not items:
+                        items = [{
+                            'product_id': prod['id'],
+                            'product_name': prod.get('name') or f'Product #{pid_int}',
+                            'quantity': 1,
+                            'price_per_kg': float(prod.get('price') or amount),
+                            'unit': prod.get('unit') or 'unit',
+                            'item_total': amount,
+                        }]
+                elif not items:
+                    items = [{
+                        'product_id': pid_int,
+                        'product_name': f'Product #{pid_int}',
+                        'quantity': 1,
+                        'price_per_kg': amount,
+                        'unit': 'unit',
+                        'item_total': amount,
+                    }]
+            except Exception as prod_err:
+                print(f"[WARN] Product lookup skipped: {prod_err}")
+
+        # Save metadata in product_details JSON so verify step can build the full receipt
+        meta_payload = json.dumps({
+            'items': items,
+            'payee_upi': payee_upi,
+            'buyer_name': buyer_name,
+            'product_id': product_id,
+        })
+
+        otp = str(random.randint(100000, 999999))
+        expires_at = datetime.now() + __import__('datetime').timedelta(minutes=10)
+
+        otp_ref = BaseModel.execute_insert(
+            """INSERT INTO payment_otps (buyer_id, buyer_phone, buyer_email, otp, amount, product_details, farmer_id, status, expires_at)
+               VALUES (%s, %s, %s, %s, %s, %s, %s, 'pending', %s)""",
+            (buyer_id, buyer_phone, buyer_email.lower(), otp, amount, meta_payload, farmer_id, expires_at)
+        )
+
+        # Product summary line for OTP email
+        item_note = ''
+        if items:
+            first_item = items[0]
+            p_label = first_item.get('product_name') or 'Product'
+            p_id_txt = f" (ID: #{first_item['product_id']})" if first_item.get('product_id') else ''
+            item_note = f"<p style='color:#374151;font-size:13px;margin:4px 0;'>For: <strong>{p_label}</strong>{p_id_txt}</p>"
+
+        otp_html = f"""
+        <div style="font-family:Arial,sans-serif;max-width:460px;margin:auto;padding:24px;background:#f0fdf4;border-radius:16px;text-align:center;">
+            <h2 style="color:#166534;margin:0 0 6px;">🔐 Payment Verification OTP</h2>
+            <p style="color:#555;margin:4px 0;">Verify your UPI payment to receive your receipt:</p>
+            <h1 style="color:#166534;font-size:32px;margin:8px 0;">₹{amount:.2f}</h1>
+            {item_note}
+            <div style="background:#166534;color:#fff;font-size:34px;letter-spacing:10px;padding:14px 24px;border-radius:12px;display:inline-block;margin:16px 0;font-weight:700;">
+                {otp}
+            </div>
+            <p style="color:#6b7280;font-size:12px;">Valid for 10 minutes. Enter this code to confirm payment and receive your full receipt by email.</p>
+            <p style="color:#166534;font-weight:600;margin-top:16px;">SmartFarming Market Place</p>
+        </div>
+        """
+        sent = _send_email(buyer_email, f'Payment OTP: {otp} - SmartFarming', otp_html, sync=True)
+        if not sent:
+            return _pjson({'error': 'Failed to send OTP email. Please check the email address and try again.'}, 500)
+
+        return _pjson({
+            'success': True,
+            'otp_reference': otp_ref,
+            'message': f'OTP sent to {buyer_email}',
+            'expires_in': 600,
+        })
+    except Exception as e:
+        print(f"[ERR] fa_generate_payment_otp: {e}")
+        return _pjson({'error': str(e)}, 500)
+
+
+@payments_router.post('/verify-payment-otp')
+async def fa_verify_payment_otp(request: FastAPIRequest):
+    """Verify payment OTP (logged-in or guest), record payment & receipt, and email itemized receipt."""
+    try:
+        data = await request.json()
+        otp = (data.get('otp') or '').strip()
+        email_filter = (data.get('email') or '').strip().lower()
+
+        if not otp or len(otp) != 6:
+            return _pjson({'error': 'Enter a valid 6-digit OTP'}, 400)
+
+        if email_filter:
+            otp_record = BaseModel.execute_query(
+                """SELECT * FROM payment_otps
+                   WHERE otp = %s AND LOWER(buyer_email) = %s AND status = 'pending' AND expires_at > NOW()
+                   ORDER BY created_at DESC LIMIT 1""",
+                (otp, email_filter), fetch_one=True
+            )
+        else:
+            otp_record = BaseModel.execute_query(
+                """SELECT * FROM payment_otps
+                   WHERE otp = %s AND status = 'pending' AND expires_at > NOW()
+                   ORDER BY created_at DESC LIMIT 1""",
+                (otp,), fetch_one=True
+            )
+
+        if not otp_record:
+            return _pjson({'error': 'Invalid or expired OTP'}, 400)
+
+        # Mark OTP verified
+        BaseModel.execute_query(
+            "UPDATE payment_otps SET status = 'verified', verified_at = NOW() WHERE id = %s",
+            (otp_record['id'],)
+        )
+
+        # Unpack metadata (supports legacy list format too)
+        items = []
+        payee_upi = ''
+        buyer_name = 'Guest Customer'
+        try:
+            parsed = json.loads(otp_record.get('product_details') or '[]')
+            if isinstance(parsed, dict):
+                items = parsed.get('items') or []
+                payee_upi = parsed.get('payee_upi') or ''
+                buyer_name = parsed.get('buyer_name') or buyer_name
+            elif isinstance(parsed, list):
+                items = parsed
+        except Exception:
+            items = []
+
+        # Farmer details
+        farmer_info = {}
+        farmer_id = otp_record.get('farmer_id')
+        if farmer_id:
+            farmer = BaseModel.execute_query(
+                "SELECT first_name, last_name, phone, email, upi_id, bank_name FROM farmers WHERE id = %s",
+                (int(farmer_id),), fetch_one=True
+            )
+            if farmer:
+                farmer_info = {
+                    'name': f"{farmer.get('first_name', '')} {farmer.get('last_name', '')}".strip(),
+                    'phone': farmer.get('phone', ''),
+                    'upi_id': payee_upi or farmer.get('upi_id', ''),
+                    'bank_name': farmer.get('bank_name', ''),
+                }
+        if not farmer_info.get('upi_id') and payee_upi:
+            farmer_info['upi_id'] = payee_upi
+
+        # Buyer details
+        buyer_phone = otp_record.get('buyer_phone') or ''
+        buyer_email = otp_record.get('buyer_email') or email_filter
+        buyer_info = {'name': buyer_name, 'phone': buyer_phone, 'email': buyer_email}
+        buyer_id = otp_record.get('buyer_id')
+        if buyer_id:
+            buyer = BaseModel.execute_query(
+                "SELECT first_name, last_name, phone, email FROM buyers WHERE id = %s",
+                (int(buyer_id),), fetch_one=True
+            )
+            if buyer:
+                buyer_info = {
+                    'name': f"{buyer.get('first_name', '')} {buyer.get('last_name', '')}".strip() or buyer_name,
+                    'phone': buyer_phone or buyer.get('phone', ''),
+                    'email': buyer_email or buyer.get('email', ''),
+                }
+
+        amount = float(otp_record['amount']) if otp_record.get('amount') else 0.0
+        now_dt = datetime.now()
+        txn_id = f"TXN-{otp_record['id']}-{random.randint(1000,9999)}"
+        receipt_code = f"RCP-{now_dt.strftime('%Y%m%d')}-{otp_record['id']}-{random.randint(100,999)}"
+
+        # 1. Record payment in `payments` table (shows in admin transactions / payments list)
+        payment_db_id = None
+        try:
+            payment_db_id = BaseModel.execute_insert(
+                """INSERT INTO payments (buyer_id, amount, payment_method, status, transaction_id, payment_date, created_at)
+                   VALUES (%s, %s, 'upi_quick', 'completed', %s, NOW(), NOW())""",
+                (buyer_id, amount, txn_id)
+            )
+        except Exception as pay_err:
+            print(f"[WARN] Could not insert payments row: {pay_err}")
+
+        # 2. Record receipt in `receipts` & `receipt_items` (shows in admin receipts list)
+        receipt_db_id = None
+        try:
+            receipt_db_id = BaseModel.execute_insert(
+                """INSERT INTO receipts (receipt_id, payment_id, buyer_id, farmer_id, subtotal, discount, grand_total,
+                                         payment_type, payment_status, buyer_name, buyer_phone, buyer_email, created_at)
+                   VALUES (%s, %s, %s, %s, %s, 0, %s, 'upi_quick', 'completed', %s, %s, %s, NOW())""",
+                (receipt_code, payment_db_id, buyer_id, farmer_id, amount, amount,
+                 buyer_info.get('name', 'Guest Customer'), buyer_info.get('phone', ''), buyer_info.get('email', ''))
+            )
+            if receipt_db_id and items:
+                for it in items:
+                    qty = float(it.get('quantity') or it.get('quantity_kg') or 1)
+                    price = float(it.get('price_per_kg') or it.get('price') or amount)
+                    it_total = float(it.get('item_total') or (qty * price))
+                    BaseModel.execute_insert(
+                        """INSERT INTO receipt_items (receipt_id, product_id, product_name, quantity_kg, price_per_kg, item_total)
+                           VALUES (%s, %s, %s, %s, %s, %s)""",
+                        (receipt_db_id, it.get('product_id'), it.get('product_name') or 'Product', qty, price, it_total)
+                    )
+        except Exception as rec_err:
+            print(f"[WARN] Could not insert receipt row: {rec_err}")
+
+        # 3. Email full itemized receipt to the provided email
+        email_sent = False
+        if buyer_info.get('email'):
+            if items:
+                rows_html = ''.join(
+                    f"<tr>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;font-family:monospace;'>{('#' + str(it.get('product_id'))) if it.get('product_id') else '—'}</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>{it.get('product_name') or 'Product'}</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;'>{it.get('quantity') or 1}</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;'>₹{float(it.get('price_per_kg') or it.get('price') or amount):.2f}</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:600;'>₹{float(it.get('item_total') or amount):.2f}</td>"
+                    f"</tr>"
+                    for it in items
+                )
+            else:
+                rows_html = (
+                    f"<tr>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>—</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;'>Direct UPI Payment</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;'>1</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;'>₹{amount:.2f}</td>"
+                    f"<td style='padding:8px;border-bottom:1px solid #e5e7eb;text-align:right;font-weight:600;'>₹{amount:.2f}</td>"
+                    f"</tr>"
+                )
+
+            farmer_row = f"<p style='margin:4px 0;font-size:13px;'><strong>Farmer:</strong> {farmer_info['name']}</p>" if farmer_info.get('name') else ''
+            upi_row = f"<p style='margin:4px 0;font-size:13px;'><strong>Paid to UPI:</strong> <span style='font-family:monospace;color:#166534;'>{farmer_info['upi_id']}</span></p>" if farmer_info.get('upi_id') else ''
+
+            receipt_html = f"""
+            <div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;background:#f0fdf4;border-radius:16px;border:1px solid #bbf7d0;">
+                <h2 style="color:#166534;margin:0 0 4px;">🧾 SmartFarm Payment Receipt</h2>
+                <p style="color:#6b7280;margin:0 0 16px;font-size:13px;">Thank you for your payment!</p>
+                <div style="background:#ffffff;border-radius:12px;padding:14px 16px;margin-bottom:16px;border:1px solid #dcfce7;">
+                    <p style="margin:4px 0;font-size:13px;"><strong>Receipt ID:</strong> <span style="font-family:monospace;">{receipt_code}</span></p>
+                    <p style="margin:4px 0;font-size:13px;"><strong>Transaction ID:</strong> <span style="font-family:monospace;">{txn_id}</span></p>
+                    <p style="margin:4px 0;font-size:13px;"><strong>Date:</strong> {now_dt.strftime('%d %b %Y, %I:%M %p')}</p>
+                    <p style="margin:4px 0;font-size:13px;"><strong>Customer Phone:</strong> {buyer_info.get('phone') or 'N/A'}</p>
+                    <p style="margin:4px 0;font-size:13px;"><strong>Customer Email:</strong> {buyer_info.get('email')}</p>
+                    {farmer_row}
+                    {upi_row}
+                    <p style="margin:4px 0;font-size:13px;"><strong>Status:</strong> <span style="color:#16a34a;font-weight:700;">COMPLETED</span></p>
+                </div>
+                <table style="width:100%;border-collapse:collapse;background:#ffffff;border-radius:10px;overflow:hidden;font-size:13px;">
+                    <thead>
+                        <tr style="background:#166534;color:#ffffff;">
+                            <th style="padding:8px;text-align:left;">Product ID</th>
+                            <th style="padding:8px;text-align:left;">Item</th>
+                            <th style="padding:8px;text-align:right;">Qty</th>
+                            <th style="padding:8px;text-align:right;">Price</th>
+                            <th style="padding:8px;text-align:right;">Total</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {rows_html}
+                    </tbody>
+                </table>
+                <div style="text-align:right;margin-top:14px;font-size:18px;font-weight:800;color:#166534;">
+                    Total Paid: ₹{amount:.2f}
+                </div>
+                <p style="color:#6b7280;font-size:11px;margin-top:18px;text-align:center;">
+                    This receipt has been recorded in SmartFarm Payments. Keep it for your records.
+                </p>
+            </div>
+            """
+            email_sent = _send_email(
+                buyer_info['email'],
+                f'SmartFarm Payment Receipt - {receipt_code} (₹{amount:.2f})',
+                receipt_html,
+                sync=True
+            )
+
+        return _pjson({
+            'success': True,
+            'verified': True,
+            'email_sent': bool(email_sent),
+            'payment': {
+                'amount': amount,
+                'status': 'completed',
+                'transaction_id': txn_id,
+                'receipt_id': receipt_code,
+                'buyer': buyer_info,
+                'farmer': farmer_info,
+                'items': items,
+                'verified_at': now_dt.isoformat(),
+            }
+        })
+    except Exception as e:
+        print(f"[ERR] fa_verify_payment_otp: {e}")
         return _pjson({'error': str(e)}, 500)
 
 
