@@ -100,6 +100,17 @@ class ChunkErrorBoundary extends React.Component {
   }
   componentDidCatch(error, info) {
     console.error('[ChunkError]', error, info);
+    const msg = error?.message || '';
+    const isChunkErr = error?.name === 'ChunkLoadError' || /Loading chunk .* failed/i.test(msg);
+    if (isChunkErr) {
+      const key = 'sf_chunk_reload_done';
+      if (!sessionStorage.getItem(key)) {
+        sessionStorage.setItem(key, '1');
+        const url = new URL(window.location.href);
+        url.searchParams.set('v', String(Date.now()));
+        window.location.replace(url.toString());
+      }
+    }
   }
   render() {
     if (this.state.hasError) {
@@ -113,10 +124,15 @@ class ChunkErrorBoundary extends React.Component {
           <div style={{ fontSize: '48px', marginBottom: '16px' }}>⚠️</div>
           <h2 style={{ margin: '0 0 8px', color: '#86efac' }}>Page failed to load</h2>
           <p style={{ color: '#a7f3d0', marginBottom: '20px', fontSize: '14px' }}>
-            This can happen on slow connections. Click below to retry.
+            A new version may have been deployed. Click below to reload cleanly.
           </p>
           <button
-            onClick={() => window.location.reload()}
+            onClick={() => {
+              sessionStorage.removeItem('sf_chunk_reload_done');
+              const url = new URL(window.location.href);
+              url.searchParams.set('v', String(Date.now()));
+              window.location.replace(url.toString());
+            }}
             style={{
               padding: '12px 32px', background: '#22c55e', color: '#fff',
               border: 'none', borderRadius: '8px', cursor: 'pointer',
