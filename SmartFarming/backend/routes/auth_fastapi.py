@@ -913,17 +913,17 @@ async def mark_all_notifications_read(user_info: tuple = Depends(get_current_use
                 _ensure_notifications_user_type()
                 BaseModel.execute_query(
                     """UPDATE notifications SET is_read = TRUE, read_at = CURRENT_TIMESTAMP
-                       WHERE user_id = %s AND (user_type = %s OR user_type IS NULL) AND is_read = FALSE""",
+                       WHERE user_id = %s AND (user_type = %s OR user_type IS NULL) AND COALESCE(is_read, FALSE) = FALSE""",
                     (int(user_id), normalized_role)
                 )
             except Exception:
                 BaseModel.execute_query(
-                    "UPDATE notifications SET is_read = TRUE, read_at = CURRENT_TIMESTAMP WHERE user_id = %s AND is_read = FALSE",
+                    "UPDATE notifications SET is_read = TRUE, read_at = CURRENT_TIMESTAMP WHERE user_id = %s AND COALESCE(is_read, FALSE) = FALSE",
                     (int(user_id),)
                 )
         else:
             BaseModel.execute_query(
-                "UPDATE notifications SET is_read = TRUE, read_at = CURRENT_TIMESTAMP WHERE user_id = %s AND is_read = FALSE",
+                "UPDATE notifications SET is_read = TRUE, read_at = CURRENT_TIMESTAMP WHERE user_id = %s AND COALESCE(is_read, FALSE) = FALSE",
                 (int(user_id),)
             )
         return {'success': True, 'message': 'All notifications marked as read'}

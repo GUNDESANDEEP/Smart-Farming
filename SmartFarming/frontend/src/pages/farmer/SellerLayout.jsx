@@ -50,6 +50,7 @@ export default function SellerLayout({ children, title, subtitle }) {
   const [notifications, setNotifications] = useState([]);
   const profileRef = useRef(null);
   const notifRef = useRef(null);
+  const markingReadRef = useRef(false);
 
   const formatTimeAgo = (ts) => {
     try {
@@ -78,6 +79,7 @@ export default function SellerLayout({ children, title, subtitle }) {
 
   // Load real notifications from PostgreSQL backend + localStorage fallback
   const loadAdminNotifs = async () => {
+    if (markingReadRef.current) return;
     let dbNotifs = [];
     try {
       const token = localStorage.getItem('access_token');
@@ -125,6 +127,7 @@ export default function SellerLayout({ children, title, subtitle }) {
         }));
     } catch {}
 
+    if (markingReadRef.current) return;
     setNotifications([...dbNotifs, ...localNotifs]);
   };
 
@@ -177,6 +180,7 @@ export default function SellerLayout({ children, title, subtitle }) {
   const unreadCount = notifications.filter(n => n.unread).length;
 
   const markAllRead = async () => {
+    markingReadRef.current = true;
     setNotifications(prev => prev.map(n => ({ ...n, unread: false })));
     persistLocalRead(null);
     try {
@@ -184,10 +188,13 @@ export default function SellerLayout({ children, title, subtitle }) {
       if (!token) return;
       await fetch(`${API_BASE_URL}/auth/notifications/read-all`, {
         method: 'POST',
+        keepalive: true,
         headers: { Authorization: `Bearer ${token}` }
       });
     } catch (err) {
       console.error('Error marking all notifications read:', err);
+    } finally {
+      markingReadRef.current = false;
     }
   };
 
@@ -326,6 +333,7 @@ export default function SellerLayout({ children, title, subtitle }) {
                               if (token) {
                                 await fetch(`${API_BASE_URL}/auth/notifications/${n.id}/read`, {
                                   method: 'POST',
+                                  keepalive: true,
                                   headers: { Authorization: `Bearer ${token}` }
                                 });
                               }
