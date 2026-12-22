@@ -160,7 +160,7 @@ const LoginPage = () => {
       toast.success('OTP sent to your email!');
       setForgotStep(2);
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to send OTP');
+      toast.error(err.response?.data?.error || err.response?.data?.detail || err.response?.data?.message || 'Failed to send OTP');
     } finally { setForgotLoading(false); }
   };
 
@@ -175,7 +175,7 @@ const LoginPage = () => {
       setForgotStep(1);
       setForgotEmail(''); setForgotOtp(''); setNewPassword('');
     } catch (err) {
-      toast.error(err.response?.data?.error || 'Failed to reset password');
+      toast.error(err.response?.data?.error || err.response?.data?.detail || err.response?.data?.message || 'Failed to reset password');
     } finally { setForgotLoading(false); }
   };
 

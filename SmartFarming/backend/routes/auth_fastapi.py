@@ -960,3 +960,107 @@ async def mark_notification_read(notification_id: int, user_info: tuple = Depend
     except Exception as e:
         print(f"[ERR] mark_notification_read: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# ============================================================================
+# FORGOT PASSWORD & RESET PASSWORD ENDPOINTS
+# ============================================================================
+
+from fastapi.responses import JSONResponse
+
+class ForgotPasswordRequest(PydanticModel):
+    email: str
+
+class ResetPasswordRequest(PydanticModel):
+    email: str
+    otp: str
+    new_password: str
+
+
+@auth_router.post("/forgot-password")
+async def forgot_password(request: ForgotPasswordRequest):
+    """Send a 6-digit password reset OTP email to an existing farmer, buyer, or admin."""
+    try:
+        email = request.email.strip().lower()
+        if not email:
+            return JSONResponse(status_code=400, content={'error': 'Email is required'})
+        if '@' not in email or '.' not in email:
+            return JSONResponse(status_code=400, content={'error': 'Invalid email format'})
+
+        user = BaseModel.execute_query(
+            "SELECT id, first_name, email FROM farmers WHERE LOWER(email) = %s",
+            (email,), fetch_one=True
+        )
+        if not user:
+            user = BaseModel.execute_query(
+                "SELECT id, first_name, email FROM buyers WHERE LOWER(email) = %s",
+                (email,), fetch_one=True
+            )
+        if not user:
+            user = BaseModel.execute_query(
+                "SELECT admin_id as id, first_name, email FROM admins WHERE LOWER(email) = %s",
+                (email,), fetch_one=True
+            )
+        if not user:
+            return JSONResponse(status_code=404, content={'error': 'No account found with this email'})
+
+        target_email = (user.get('email') or email).strip()
+        otp_code = "".join(random.choices(string.digits, k=6))
+        OTP.create(email=email, otp_code=otp_code, purpose='password_reset')
+
+        from utils.email_service import EmailService
+        res = EmailService.send_otp_email_safe(
+            target_email,
+            otp_code,
+            purpose='password_reset',
+            user_name=user.get('first_name') or 'User'
+        )
+        if not res.get('sent'):
+            return JSONResponse(status_code=500, content={'error': 'Failed to send OTP email. Please try again.'})
+
+        return {'success': True, 'message': 'OTP sent to your email'}
+    except Exception as e:
+        print(f"[ERR] forgot_password: {e}")
+        return JSONResponse(status_code=500, content={'error': str(e)})
+
+
+@auth_router.post("/reset-password")
+async def reset_password(request: ResetPasswordRequest):
+    """Verify password reset OTP and update the user's password."""
+    try:
+        email = request.email.strip().lower()
+        otp_code = request.otp.strip()
+        new_password = request.new_password
+
+        if not all([email, otp_code, new_password]):
+            return JSONResponse(status_code=400, content={'error': 'All fields are required'})
+        if len(new_password) < 6:
+            return JSONResponse(status_code=400, content={'error': 'Password must be at least 6 characters'})
+
+        otp_record = OTP.verify(email=email, otp_code=otp_code)
+        if not otp_record:
+            return JSONResponse(status_code=400, content={'error': 'Invalid or expired OTP'})
+        if otp_record.get('purpose') not in (None, 'password_reset', 'forgot_password'):
+            return JSONResponse(status_code=400, content={'error': 'Invalid OTP for password reset'})
+
+        hashed = generate_password_hash(new_password)
+        updated = False
+
+        if BaseModel.execute_query("SELECT id FROM farmers WHERE LOWER(email) = %s", (email,), fetch_one=True):
+            BaseModel.execute_query("UPDATE farmers SET password_hash = %s WHERE LOWER(email) = %s", (hashed, email))
+            updated = True
+        if BaseModel.execute_query("SELECT id FROM buyers WHERE LOWER(email) = %s", (email,), fetch_one=True):
+            BaseModel.execute_query("UPDATE buyers SET password_hash = %s WHERE LOWER(email) = %s", (hashed, email))
+            updated = True
+        if BaseModel.execute_query("SELECT admin_id FROM admins WHERE LOWER(email) = %s", (email,), fetch_one=True):
+            BaseModel.execute_query("UPDATE admins SET password_hash = %s WHERE LOWER(email) = %s", (hashed, email))
+            updated = True
+
+        if not updated:
+            return JSONResponse(status_code=404, content={'error': 'No account found with this email'})
+
+        OTP.mark_verified(otp_record['id'])
+        return {'success': True, 'message': 'Password reset successfully'}
+    except Exception as e:
+        print(f"[ERR] reset_password: {e}")
+        return JSONResponse(status_code=500, content={'error': str(e)})
