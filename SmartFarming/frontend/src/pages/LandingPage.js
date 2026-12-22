@@ -2,7 +2,7 @@ import React, { useEffect, useState, useRef } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { FiArrowRight } from 'react-icons/fi';
 import toast from 'react-hot-toast';
-import { paymentsAPI } from '../services/api';
+import { paymentsAPI, API_BASE_URL } from '../services/api';
 import '../styles/landing.css';
 
 /* Tiny QR code generator URL (no external library needed) */
@@ -44,8 +44,7 @@ const LandingPage = () => {
     if (value && value.length > 0) {
       setLoadingProduct(true);
       try {
-        const API = process.env.REACT_APP_API_URL || 'http://localhost:8000/api';
-        const res = await fetch(`${API}/buyer/products?page=1&limit=100`);
+        const res = await fetch(`${API_BASE_URL}/buyer/products?page=1&limit=100`);
         const data = await res.json();
         const products = data.products || data || [];
         const product = Array.isArray(products) ? products.find(p => String(p.id) === String(value)) : null;
@@ -60,25 +59,21 @@ const LandingPage = () => {
 
   /* Generate UPI QR */
   const handleGenerateQR = async () => {
-    const token = localStorage.getItem('access_token');
-    if (!token) {
-      toast.error('Please login to your account to generate a payment QR code.');
-      return;
-    }
-
     const { phone, amount, upiId } = payForm;
     if (!phone || phone.length < 10) { toast.error('Enter a valid 10-digit phone number'); return; }
     if (!amount || parseFloat(amount) <= 0) { toast.error('Enter a valid amount'); return; }
 
-    const payeeUPI = upiId || `${phone}@ybl`;
+    const payeeUPI = (upiId || `${phone}@ybl`).trim();
     const amountVal = parseFloat(amount).toFixed(2);
     const txnNote = payForm.productId ? `SmartFarm-Product-${payForm.productId}` : 'SmartFarm-Payment';
-    const upiLink = `upi://pay?pa=${payeeUPI}&pn=SmartFarm&am=${amountVal}&cu=INR&tn=${txnNote}`;
+    const upiLink = `upi://pay?pa=${encodeURIComponent(payeeUPI)}&pn=SmartFarm&am=${amountVal}&cu=INR&tn=${encodeURIComponent(txnNote)}`;
 
     setQrData({ upiLink, payeeUPI, amount: amountVal, qrImageUrl: generateQRCodeURL(upiLink, 250) });
     setPayStep(2);
 
-    // Also generate OTP for verification (needs login token)
+    // Generate OTP for verification only if user is logged in (prevents 401 redirect)
+    const token = localStorage.getItem('access_token');
+    if (!token) return;
     try {
       const userStr = localStorage.getItem('user');
       let userEmail = '';
@@ -99,7 +94,16 @@ const LandingPage = () => {
     } catch (err) { /* OTP generation fallback */ }
   };
 
-  const handlePaidClick = () => setPayStep(3);
+  const handlePaidClick = () => {
+    const token = localStorage.getItem('access_token');
+    if (!token) {
+      toast.error('Please login to verify your payment and get a receipt.');
+      resetPayModal();
+      navigate('/login');
+      return;
+    }
+    setPayStep(3);
+  };
 
   /* Verify OTP */
   const handleVerifyOTP = async () => {
@@ -243,7 +247,7 @@ const LandingPage = () => {
 
               <button className="otp-verify-btn" onClick={handlePaidClick}
                 style={{ background: 'linear-gradient(135deg,#1d4ed8,#3b82f6)' }}>
-                I have Paid - Verify Now
+                {localStorage.getItem('access_token') ? 'I have Paid - Verify Now' : 'Login to Verify & Get Receipt'}
               </button>
               <button className="otp-cancel-btn" onClick={() => setPayStep(1)}>Back</button>
             </>)}
