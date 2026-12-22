@@ -1,5 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
-import { FiSend, FiCamera, FiGlobe, FiX, FiPaperclip, FiVolume2, FiVolumeX, FiPlus, FiTrash2, FiMessageSquare, FiMenu } from 'react-icons/fi';
+import { useNavigate } from 'react-router-dom';
+import { FiSend, FiCamera, FiGlobe, FiX, FiPaperclip, FiVolume2, FiVolumeX, FiPlus, FiTrash2, FiMessageSquare, FiMenu, FiArrowLeft } from 'react-icons/fi';
 import axios from 'axios';
 
 const _rawUrl = process.env.REACT_APP_API_URL || 'http://localhost:8000/api';
@@ -75,6 +76,7 @@ const formatDate = (ts) => {
    AgriBot Component
    ════════════════════════════════════════════════ */
 const AgriBot = () => {
+  const navigate = useNavigate();
   const [chatList, setChatList] = useState(() => loadChats());
   const [activeChatId, setActiveChatId] = useState(null);
   const [messages, setMessages] = useState([]);
@@ -562,6 +564,14 @@ const AgriBot = () => {
         {/* Top Bar */}
         <div style={S.topBar}>
           <div style={S.topLeft}>
+            <button
+              style={S.menuBtn}
+              onClick={() => (window.history.length > 1 ? navigate(-1) : navigate('/farmer/dashboard'))}
+              title="Go back"
+              aria-label="Go back"
+            >
+              <FiArrowLeft size={18} />
+            </button>
             <button style={S.menuBtn} onClick={() => setSidebarOpen(v => !v)} title="Toggle sidebar">
               <FiMenu size={18} />
             </button>
