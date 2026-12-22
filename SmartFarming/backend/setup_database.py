@@ -502,6 +502,7 @@ TABLES = [
     CREATE TABLE IF NOT EXISTS notifications (
         id SERIAL PRIMARY KEY,
         user_id INT NOT NULL,
+        user_type VARCHAR(20),
         title VARCHAR(255),
         message TEXT,
         type VARCHAR(50),
@@ -511,6 +512,9 @@ TABLES = [
         read_at TIMESTAMP,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
     );
+    """,
+    """
+    ALTER TABLE notifications ADD COLUMN IF NOT EXISTS user_type VARCHAR(20);
     """,
 
     # ==================== USERS (if auth routes use it) ====================

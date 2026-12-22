@@ -1053,7 +1053,7 @@ const AdminNotifications = () => {
   const loadUserCounts = async () => {
     setLoadStatus('Loading users from database...');
     try {
-      const res = await adminAPI.getUsers({});
+      const res = await adminAPI.getUsers(1, 1000, {});
       const data = res.data;
       
       let rawUsers = Array.isArray(data)
@@ -1160,7 +1160,7 @@ const AdminNotifications = () => {
       toast.success(`📢 Notification sent to ${sentTo.join(' & ')}!`);
     } catch (err) {
       console.error('Failed to send admin notification:', err);
-      toast.error(err.response?.data?.error || 'Failed to send notification via API.');
+      toast.error(err.response?.data?.error || err.response?.data?.message || err.response?.data?.detail || 'Failed to send notification via API.');
     } finally {
       setSending(false);
     }

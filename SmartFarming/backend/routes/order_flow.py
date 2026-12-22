@@ -1081,3 +1081,40 @@ async def checkout(request: Request, user_id: str = Depends(get_current_user)):
     except Exception as e:
         print(f"Checkout error: {e}")
         return JSONResponse(status_code=500, content={'error': str(e)})
+
+
+# ============================================================================
+# DELETE ORDER (Admin only)
+# ============================================================================
+
+@order_flow_router.delete('/{order_id}')
+async def delete_order(order_id: int, request: Request):
+    """Permanently delete an order (admin only)."""
+    try:
+        from fastapi import HTTPException
+        from utils.jwt_utils import decode_token
+        auth = request.headers.get('Authorization', '')
+        if not auth.startswith('Bearer '):
+            return JSONResponse(status_code=401, content={'error': 'Authentication required'})
+        decoded = decode_token(auth[7:])
+        role = (decoded.get('role') or '').lower()
+        if role not in ('admin', 'super_admin', 'moderator', 'analyst'):
+            return JSONResponse(status_code=403, content={'error': 'Admin access required'})
+
+        existing = BaseModel.execute_query("SELECT id FROM orders WHERE id = %s", (order_id,), fetch_one=True)
+        if not existing:
+            return JSONResponse(status_code=404, content={'error': 'Order not found'})
+
+        for table in ('order_tracking', 'disputes', 'return_requests', 'payments'):
+            try:
+                BaseModel.execute_query(f"DELETE FROM {table} WHERE order_id = %s", (order_id,))
+            except Exception as child_err:
+                print(f"[WARN] delete_order cleanup {table} skipped: {child_err}")
+
+        BaseModel.execute_query("DELETE FROM orders WHERE id = %s", (order_id,))
+        return JSONResponse(content={'success': True, 'message': f'Order #{order_id} deleted'})
+    except HTTPException as he:
+        return JSONResponse(status_code=he.status_code, content={'error': he.detail})
+    except Exception as e:
+        print(f"[ERR] delete_order: {e}")
+        return JSONResponse(status_code=500, content={'error': str(e)})

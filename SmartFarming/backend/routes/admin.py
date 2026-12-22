@@ -1586,4 +1586,83 @@ async def fa_settle_earning(earning_id: int, request: FastAPIRequest):
         return _ajson({'error': str(e)}, 500)
 
 
+@admin_router.post('/notifications')
+async def fa_send_notifications(request: FastAPIRequest):
+    """Send an admin broadcast notification to farmers, buyers, or both."""
+    try:
+        admin, _ = _fa_check_admin(request)
+        if not admin:
+            return _ajson({'error': 'Admin access required'}, 403)
+
+        body = await request.json()
+        target = (body.get('target') or 'both').strip().lower()
+        message = (body.get('message') or '').strip()
+        title = (body.get('title') or 'Admin Announcement').strip()
+
+        if target not in ('farmers', 'buyers', 'both'):
+            return _ajson({'error': 'Invalid target. Must be farmers, buyers, or both'}, 400)
+        if not message:
+            return _ajson({'error': 'Message is required'}, 400)
+
+        # Ensure notifications table and user_type column exist on older databases
+        try:
+            BaseModel.execute_query("""
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id SERIAL PRIMARY KEY,
+                    user_id INT NOT NULL,
+                    user_type VARCHAR(20),
+                    title VARCHAR(255),
+                    message TEXT,
+                    type VARCHAR(50),
+                    data JSONB,
+                    action_url VARCHAR(500),
+                    is_read BOOLEAN DEFAULT FALSE,
+                    read_at TIMESTAMP,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                )
+            """)
+            BaseModel.execute_query(
+                "ALTER TABLE notifications ADD COLUMN IF NOT EXISTS user_type VARCHAR(20)"
+            )
+        except Exception as schema_err:
+            print(f"[WARN] Could not verify notifications schema: {schema_err}")
+
+        recipients = []
+        if target in ('farmers', 'both'):
+            farmers = BaseModel.execute_query("SELECT id FROM farmers", fetch_all=True) or []
+            for f in farmers:
+                recipients.append((f['id'], 'farmer'))
+        if target in ('buyers', 'both'):
+            buyers = BaseModel.execute_query("SELECT id FROM buyers", fetch_all=True) or []
+            for b in buyers:
+                recipients.append((b['id'], 'buyer'))
+
+        sent_count = 0
+        for uid, utype in recipients:
+            try:
+                BaseModel.execute_query(
+                    """INSERT INTO notifications (user_id, user_type, title, message, type, is_read, created_at)
+                       VALUES (%s, %s, %s, %s, 'admin', FALSE, CURRENT_TIMESTAMP)""",
+                    (uid, utype, title, message)
+                )
+            except Exception:
+                # Fallback if user_type column is unavailable
+                BaseModel.execute_query(
+                    """INSERT INTO notifications (user_id, title, message, type, is_read, created_at)
+                       VALUES (%s, %s, %s, 'admin', FALSE, CURRENT_TIMESTAMP)""",
+                    (uid, title, message)
+                )
+            sent_count += 1
+
+        return _ajson({
+            'success': True,
+            'sent_count': sent_count,
+            'target': target,
+            'message': f'Notification sent to {sent_count} user(s)',
+        })
+    except Exception as e:
+        print(f"[ERR] fa_send_notifications: {e}")
+        return _ajson({'error': str(e)}, 500)
+
+
 

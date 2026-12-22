@@ -29,8 +29,8 @@ const Navigation = () => {
       });
       const data = await res.json();
       if (data.success) {
-        setBuyerNotifCount(data.unread_count);
-        setBuyerNotifs(data.notifications.slice(0, 5));
+        setBuyerNotifCount(data.unread_count || 0);
+        setBuyerNotifs((data.notifications || []).slice(0, 5));
       }
     } catch (err) {
       console.error('Load notifications error:', err);
@@ -191,7 +191,7 @@ const Navigation = () => {
                           <span style={{ fontSize: '1.1rem', flexShrink: 0, marginTop: 2 }}>📢</span>
                           <div style={{ flex: 1, minWidth: 0 }}>
                             <p style={{ margin: 0, fontSize: '0.82rem', fontWeight: 600, color: '#92400e', lineHeight: 1.3 }}>{n.message}</p>
-                            <span style={{ fontSize: '0.65rem', color: '#b45309' }}>Admin · {timeAgo(n.timestamp)}</span>
+                            <span style={{ fontSize: '0.65rem', color: '#b45309' }}>Admin · {timeAgo(n.created_at || n.timestamp)}</span>
                           </div>
                           <button onClick={(e) => { e.stopPropagation(); dismissBuyerNotif(n.id); }}
                             style={{ background: 'none', border: 'none', color: '#9ca3af', cursor: 'pointer', fontSize: '0.7rem', padding: 2, flexShrink: 0 }}>✕</button>

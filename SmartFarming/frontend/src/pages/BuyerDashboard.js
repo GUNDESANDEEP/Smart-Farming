@@ -2,7 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { Routes, Route, useNavigate } from 'react-router-dom';
 import { FiShoppingCart, FiSearch, FiPlus, FiMinus, FiTrash2, FiPackage, FiStar, FiMapPin, FiPhone, FiDownload, FiEye, FiSave, FiCheck, FiChevronRight, FiCreditCard, FiTruck, FiShield, FiClock, FiChevronDown, FiArrowLeft, FiHeart, FiBell, FiSend, FiMessageCircle, FiFilter, FiSliders, FiTag, FiZap, FiGift, FiX } from 'react-icons/fi';
 import toast from 'react-hot-toast';
-import { buyerAPI, paymentsAPI, messagingAPI, adminAPI } from '../services/api';
+import { buyerAPI, paymentsAPI, messagingAPI, adminAPI, API_BASE_URL } from '../services/api';
 import ReceiptViewer from '../components/ReceiptViewer';
 import '../styles/dashboard.css';
 import PremiumFeaturesCard from '../components/PremiumFeaturesCard';
@@ -2545,6 +2545,31 @@ const BuyerNotifications = () => {
     } catch { return []; }
   };
 
+  const loadDbNotifs = async () => {
+    try {
+      const token = localStorage.getItem('access_token');
+      if (!token) return [];
+      const res = await fetch(`${API_BASE_URL}/auth/notifications`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json();
+      if (data.success && Array.isArray(data.notifications)) {
+        return data.notifications.map(n => ({
+          id: n.id,
+          type: n.type || 'admin',
+          title: n.title || '📢 Admin Announcement',
+          message: n.message,
+          icon: n.type === 'order' ? '📦' : '📢',
+          read: !!n.is_read,
+          created_at: n.created_at || n.timestamp,
+          isAdmin: n.type === 'admin',
+          isDb: true,
+        }));
+      }
+      return [];
+    } catch { return []; }
+  };
+
   useEffect(() => {
     const fetchNotifications = async () => {
       let apiNotifs = [];
@@ -2552,8 +2577,9 @@ const BuyerNotifications = () => {
         const res = await buyerAPI.getNotifications();
         apiNotifs = res.data || [];
       } catch {}
-      // Add sample notifications if no API data
-      if (apiNotifs.length === 0) {
+      const dbNotifs = await loadDbNotifs();
+      // Add sample notifications if no API or DB data
+      if (apiNotifs.length === 0 && dbNotifs.length === 0) {
         apiNotifs = [
           { id: '1', type: 'price_drop', title: '🔥 Price Drop Alert!', message: 'Organic Tomatoes price dropped by 20%! Was ₹60, now ₹48/kg', icon: '📉', read: false, created_at: new Date().toISOString() },
           { id: '2', type: 'order', title: '📦 Order Shipped', message: 'Your order #ORD-2024-001 has been dispatched and is on its way!', icon: '🚚', read: false, created_at: new Date(Date.now() - 3600000).toISOString() },
@@ -2562,27 +2588,52 @@ const BuyerNotifications = () => {
           { id: '5', type: 'delivery', title: '✅ Delivered!', message: 'Your order of Fresh Milk has been delivered. Rate your experience!', icon: '📬', read: true, created_at: new Date(Date.now() - 172800000).toISOString() },
         ];
       }
-      // Merge admin notifications at the top
+      // Merge DB and local admin notifications at the top
       const adminNotifs = loadAdminNotifs();
-      setNotifications([...adminNotifs, ...apiNotifs]);
+      setNotifications([...dbNotifs, ...adminNotifs, ...apiNotifs]);
       setLoading(false);
     };
     fetchNotifications();
     // Listen for new admin notifications
-    const handleStorage = (e) => { if (e.key === 'sf_notifications_buyers') { setNotifications(prev => [...loadAdminNotifs(), ...prev.filter(n => !n.isAdmin)]); } };
-    const handleFocus = () => { setNotifications(prev => [...loadAdminNotifs(), ...prev.filter(n => !n.isAdmin)]); };
+    const handleStorage = (e) => { if (e.key === 'sf_notifications_buyers') { setNotifications(prev => [...prev.filter(n => n.isDb), ...loadAdminNotifs(), ...prev.filter(n => !n.isAdmin && !n.isDb)]); } };
+    const handleFocus = async () => {
+      const dbNotifs = await loadDbNotifs();
+      setNotifications(prev => [...dbNotifs, ...loadAdminNotifs(), ...prev.filter(n => !n.isAdmin && !n.isDb)]);
+    };
     window.addEventListener('storage', handleStorage);
     window.addEventListener('focus', handleFocus);
     return () => { window.removeEventListener('storage', handleStorage); window.removeEventListener('focus', handleFocus); };
   }, []);
 
   const markAsRead = async (notifId) => {
-    await buyerAPI.markNotificationRead(notifId);
+    const target = notifications.find(n => n.id === notifId);
+    if (target?.isDb) {
+      try {
+        const token = localStorage.getItem('access_token');
+        if (token) {
+          await fetch(`${API_BASE_URL}/auth/notifications/${notifId}/read`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+          });
+        }
+      } catch {}
+    } else {
+      await buyerAPI.markNotificationRead(notifId);
+    }
     setNotifications(prev => prev.map(n => n.id === notifId ? { ...n, read: true } : n));
   };
 
   const markAllRead = async () => {
     await buyerAPI.markAllNotificationsRead();
+    try {
+      const token = localStorage.getItem('access_token');
+      if (token) {
+        await fetch(`${API_BASE_URL}/auth/notifications/read-all`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+    } catch {}
     setNotifications(prev => prev.map(n => ({ ...n, read: true })));
     toast.success('All notifications marked as read');
   };
