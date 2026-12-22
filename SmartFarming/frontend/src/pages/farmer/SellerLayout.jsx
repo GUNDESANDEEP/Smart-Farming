@@ -40,15 +40,6 @@ const NAV_SECTIONS = [
   },
 ];
 
-// Sample notifications for farmers
-const SAMPLE_NOTIFICATIONS = [
-  { id: 1, type: 'order', icon: '🛒', title: 'New Order Received', text: 'Buyer placed order for 5kg Tomatoes', time: '2 min ago', unread: true },
-  { id: 2, type: 'message', icon: '💬', title: 'New Message', text: 'Buyer asked about organic certification', time: '15 min ago', unread: true },
-  { id: 3, type: 'payment', icon: '💰', title: 'Payment Received', text: '₹2,450 credited to your wallet', time: '1 hour ago', unread: false },
-  { id: 4, type: 'alert', icon: '⚠️', title: 'Low Stock Alert', text: 'Potatoes stock below 10 kg', time: '3 hours ago', unread: false },
-  { id: 5, type: 'order', icon: '📦', title: 'Order Delivered', text: 'Order #1042 marked as delivered', time: '5 hours ago', unread: false },
-];
-
 export default function SellerLayout({ children, title, subtitle }) {
   const navigate = useNavigate();
   const location = useLocation();
@@ -56,65 +47,88 @@ export default function SellerLayout({ children, title, subtitle }) {
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [profileMenuOpen, setProfileMenuOpen] = useState(false);
   const [notifPanelOpen, setNotifPanelOpen] = useState(false);
-  const [notifications, setNotifications] = useState(SAMPLE_NOTIFICATIONS);
+  const [notifications, setNotifications] = useState([]);
   const profileRef = useRef(null);
   const notifRef = useRef(null);
 
-  // Load admin notifications from PostgreSQL backend and merge with sample
-  const loadAdminNotifs = async () => {
+  const formatTimeAgo = (ts) => {
     try {
-      const token = localStorage.getItem('access_token');
-      if (!token) return;
-
-      const API_URL = API_BASE_URL;
-      const res = await fetch(`${API_URL}/auth/notifications`, {
-        headers: { Authorization: `Bearer ${token}` }
-      });
-      const data = await res.json();
-      if (data.success) {
-        const dbNotifs = (data.notifications || []).map(n => {
-          const diff = Math.floor((Date.now() - new Date(n.created_at || n.timestamp).getTime()) / 60000);
-          const timeStr = diff < 1 ? 'Just now' : diff < 60 ? `${diff} min ago` : diff < 1440 ? `${Math.floor(diff/60)}h ago` : `${Math.floor(diff/1440)}d ago`;
-          return {
-            id: n.id,
-            type: n.type || 'admin',
-            icon: '📢',
-            title: n.title || 'Admin Notification',
-            text: n.message,
-            time: timeStr,
-            unread: !n.is_read,
-            isAdmin: true,
-          };
-        });
-
-        // Load local ones too for backup, if any
-        const stored = JSON.parse(localStorage.getItem('sf_notifications_farmers') || '[]');
-        const localNotifs = stored.filter(n => !n.dismissed).map(n => {
-          const diff = Math.floor((Date.now() - new Date(n.timestamp).getTime()) / 60000);
-          const timeStr = diff < 1 ? 'Just now' : diff < 60 ? `${diff} min ago` : diff < 1440 ? `${Math.floor(diff/60)}h ago` : `${Math.floor(diff/1440)}d ago`;
-          return {
-            id: `local_${n.id}`,
-            type: 'admin',
-            icon: '📢',
-            title: 'Admin Announcement',
-            text: n.message,
-            time: timeStr,
-            unread: !n.read,
-            isAdmin: true,
-          };
-        });
-
-        setNotifications(prev => {
-          const systemNotifs = prev.filter(n => !n.isAdmin);
-          return [...dbNotifs, ...localNotifs, ...systemNotifs];
-        });
-      }
-    } catch (err) {
-      console.error('Error loading admin notifications from API:', err);
-    }
+      const diff = Math.floor((Date.now() - new Date(ts).getTime()) / 60000);
+      if (isNaN(diff) || diff < 1) return 'Just now';
+      if (diff < 60) return `${diff} min ago`;
+      if (diff < 1440) return `${Math.floor(diff / 60)}h ago`;
+      return `${Math.floor(diff / 1440)}d ago`;
+    } catch { return 'Just now'; }
   };
 
-  // Close menus on outside click + load admin notifs
+  const getNotifIcon = (type) => {
+    const map = { order: '🛒', message: '💬', payment: '💰', alert: '⚠️', admin: '📢' };
+    return map[type] || '🔔';
+  };
+
+  const persistLocalRead = (localId = null) => {
+    try {
+      const stored = JSON.parse(localStorage.getItem('sf_notifications_farmers') || '[]');
+      const updated = stored.map(n =>
+        localId === null || `local_${n.id}` === localId ? { ...n, read: true } : n
+      );
+      localStorage.setItem('sf_notifications_farmers', JSON.stringify(updated));
+    } catch {}
+  };
+
+  // Load real notifications from PostgreSQL backend + localStorage fallback
+  const loadAdminNotifs = async () => {
+    let dbNotifs = [];
+    try {
+      const token = localStorage.getItem('access_token');
+      if (token) {
+        const res = await fetch(`${API_BASE_URL}/auth/notifications`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        const data = await res.json();
+        const list = data?.success
+          ? (data.notifications || [])
+          : (Array.isArray(data) ? data : []);
+        dbNotifs = list.map(n => ({
+          id: n.id,
+          type: n.type || 'admin',
+          icon: getNotifIcon(n.type || 'admin'),
+          title: n.title || (n.type === 'admin' ? 'Admin Announcement' : 'Notification'),
+          text: n.message,
+          time: formatTimeAgo(n.created_at || n.timestamp),
+          unread: !n.is_read,
+          isAdmin: (n.type || 'admin') === 'admin',
+          isDb: true,
+        }));
+      }
+    } catch (err) {
+      console.error('Error loading notifications from API:', err);
+    }
+
+    // Load localStorage admin broadcasts (deduplicated against DB rows)
+    let localNotifs = [];
+    try {
+      const dbMessages = new Set(dbNotifs.map(n => (n.text || '').trim().toLowerCase()));
+      const stored = JSON.parse(localStorage.getItem('sf_notifications_farmers') || '[]');
+      localNotifs = stored
+        .filter(n => !n.dismissed && !dbMessages.has((n.message || '').trim().toLowerCase()))
+        .map(n => ({
+          id: `local_${n.id}`,
+          type: 'admin',
+          icon: '📢',
+          title: 'Admin Announcement',
+          text: n.message,
+          time: formatTimeAgo(n.timestamp),
+          unread: !n.read,
+          isAdmin: true,
+          isDb: false,
+        }));
+    } catch {}
+
+    setNotifications([...dbNotifs, ...localNotifs]);
+  };
+
+  // Close menus on outside click + poll live notifications
   useEffect(() => {
     const handleClick = (e) => {
       if (profileRef.current && !profileRef.current.contains(e.target)) {
@@ -126,8 +140,8 @@ export default function SellerLayout({ children, title, subtitle }) {
     };
     document.addEventListener('mousedown', handleClick);
 
-    // Load admin notifications
     loadAdminNotifs();
+    const pollInterval = setInterval(loadAdminNotifs, 10000);
     const handleStorage = (e) => { if (e.key === 'sf_notifications_farmers') loadAdminNotifs(); };
     const handleFocus = () => loadAdminNotifs();
     const handleVis = () => { if (document.visibilityState === 'visible') loadAdminNotifs(); };
@@ -136,6 +150,7 @@ export default function SellerLayout({ children, title, subtitle }) {
     document.addEventListener('visibilitychange', handleVis);
 
     return () => {
+      clearInterval(pollInterval);
       document.removeEventListener('mousedown', handleClick);
       window.removeEventListener('storage', handleStorage);
       window.removeEventListener('focus', handleFocus);
@@ -163,11 +178,11 @@ export default function SellerLayout({ children, title, subtitle }) {
 
   const markAllRead = async () => {
     setNotifications(prev => prev.map(n => ({ ...n, unread: false })));
+    persistLocalRead(null);
     try {
       const token = localStorage.getItem('access_token');
       if (!token) return;
-      const API_URL = API_BASE_URL;
-      await fetch(`${API_URL}/auth/notifications/read-all`, {
+      await fetch(`${API_BASE_URL}/auth/notifications/read-all`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}` }
       });
@@ -268,7 +283,14 @@ export default function SellerLayout({ children, title, subtitle }) {
             <div ref={notifRef} style={{ position: 'relative' }}>
               <button
                 className="seller-topbar-btn"
-                onClick={() => { setNotifPanelOpen(!notifPanelOpen); setProfileMenuOpen(false); }}
+                onClick={() => {
+                  const nextOpen = !notifPanelOpen;
+                  setNotifPanelOpen(nextOpen);
+                  setProfileMenuOpen(false);
+                  if (nextOpen && unreadCount > 0) {
+                    markAllRead();
+                  }
+                }}
                 title="Notifications"
               >
                 🔔
@@ -297,13 +319,12 @@ export default function SellerLayout({ children, title, subtitle }) {
                           if (n.type === 'admin') navigate('/farmer/messages');
                           setNotifPanelOpen(false);
 
-                          // If it is a database-backed notification (represented by numeric id)
+                          // Persist read state for both DB and local notifications
                           if (typeof n.id === 'number') {
                             try {
                               const token = localStorage.getItem('access_token');
                               if (token) {
-                                const API_URL = API_BASE_URL;
-                                await fetch(`${API_URL}/auth/notifications/${n.id}/read`, {
+                                await fetch(`${API_BASE_URL}/auth/notifications/${n.id}/read`, {
                                   method: 'POST',
                                   headers: { Authorization: `Bearer ${token}` }
                                 });
@@ -311,6 +332,8 @@ export default function SellerLayout({ children, title, subtitle }) {
                             } catch (e) {
                               console.error('Error marking single notification read:', e);
                             }
+                          } else if (typeof n.id === 'string' && n.id.startsWith('local_')) {
+                            persistLocalRead(n.id);
                           }
                         }}
                       >
